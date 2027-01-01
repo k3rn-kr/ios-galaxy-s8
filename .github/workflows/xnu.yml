@@ -67,7 +67,18 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja
+          # Homebrew has no bottles for Intel macs any more and builds from source
+          # for a long time: take only what the image lacks. build.sh uses gum
+          # for its interactive menu alone.
+          need=""
+          for t in jq cmake ninja; do command -v $t >/dev/null || need="$need $t"; done
+          bash -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' || need="$need bash"
+          echo "missing:$need"
+          [ -z "$need" ] || brew install $need
+          if ! command -v gum >/dev/null; then
+            printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/gum >/dev/null
+            sudo chmod +x /usr/local/bin/gum
+          fi
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
