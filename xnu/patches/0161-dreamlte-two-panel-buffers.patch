@@ -1,0 +1,477 @@
+dreamlte: show frames from two panel buffers (boot-arg sweetfb_flip=1)
+
+Measured on an SM-G950N in TWRP: TE every 16.6 ms, DECON frame-done 14.7 ms
+after it. The copy into the one panel buffer (about 5 ms) had to fit in the
+1.9 ms between frame-done and the next TE, so the panel never got more than
+30 frames per second. Also, SwapEnd waited for both, and a present from the
+vsync timer delayed the next vsync tick.
+
+Now a thread copies each frame into the buffer that is not on display and
+points IDMA_G0 at it; SwapEnd only queues the frame; vsync ticks keep a fixed
+60 Hz grid; surfaces drawn by the GPU skip the 17 MB CPU cache clean. Logs
+"S8FLIP:" lines. Without the boot-arg nothing changes.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 413e9a0..e5f316d 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -50,6 +50,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #include <pexpert/pexpert.h>
+ #include <pexpert/arm64/board_config.h>
+ #include <kern/clock.h>
++#include <kern/thread.h>
+ #include <sys/proc.h>
+ 
+ enum {
+@@ -104,6 +105,8 @@ class AppleCLCD : public IOMobileFramebuffer {
+ 	uint64_t            fVsyncCount;
+ 
+ 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
++	void armVsync(IOTimerEventSource *sender);
++	static void presentThread(void *arg, wait_result_t result);
+ 
+ public:
+ 	uint64_t      fPhys;
+@@ -126,6 +129,9 @@ public:
+ 	uint64_t      fLastPresent;   /* mach_absolute_time of the last copy */
+ 	uint64_t      fMinGap;        /* 1/hz in timebase ticks */
+ 	bool          fScale;         /* sweetfb_scale: canvas stretched to the panel */
++	bool          fFlip;          /* sweetfb_flip: two panel buffers, shown in turn */
++	uint64_t      fNextVsync;     /* deadline of the next vsync tick (fFlip) */
++	uintptr_t     fBackPixels;    /* fFlip: kernel mapping of the buffer not shown */
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+@@ -216,6 +222,7 @@ sweet_fb_echo_loader(void)
+ #endif
+ 
+ static void s8gpu_init(void);
++static uintptr_t sweet_fb_flip_init(void);
+ static void s8gpu_publish_metal(IOService *provider);
+ 
+ bool
+@@ -301,6 +308,17 @@ AppleCLCD::start(IOService *provider)
+ 
+ #if defined(DREAMLTE)
+ 	s8gpu_init();
++	fBackPixels = sweet_fb_flip_init();
++	if (fBackPixels != 0) {
++		thread_t thread;
++		fFlip = true;
++		if (kernel_thread_start(&AppleCLCD::presentThread, this, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		} else {
++			fFlip = false;
++		}
++	}
++	IOLog("S8FLIP: %s\n", fFlip ? "on, back buffer at 0xcd100000" : "off, one panel buffer");
+ 	s8gpu_publish_metal(this);
+ #endif
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+@@ -312,6 +330,28 @@ AppleCLCD::start(IOService *provider)
+ 	return true;
+ }
+ 
++/*
++ * Next vsync tick. With sweetfb_flip the ticks keep a fixed 60 Hz grid: a
++ * relative timeout set at the end of the handler adds the handler's own time
++ * to every period.
++ */
++void
++AppleCLCD::armVsync(IOTimerEventSource *sender)
++{
++	const uint64_t period = SWEET_FB_VSYNC_US * 26ULL;      /* 26 MHz timebase */
++	if (!fFlip) {
++		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		return;
++	}
++	uint64_t now = mach_absolute_time();
++	fNextVsync += period;
++	if (fNextVsync <= now || fNextVsync > now + 2 * period) {
++		fNextVsync = now + period;
++	}
++	AbsoluteTime when = fNextVsync;
++	sender->wakeAtTime(when);
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+@@ -345,10 +385,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 				}
+ 			}
+ 		}
+-		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		fb->armVsync(sender);
+ 		return;
+ 	}
+-	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
++	bool flush = !fb->fFlip && fb->fDirty && (count % fb->fFlushTicks) == 0;
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+@@ -362,7 +402,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		fb->present(rec);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
+-	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++	fb->armVsync(sender);
+ }
+ 
+ void
+@@ -440,6 +480,55 @@ sweet_fb_trigger(bool enable)
+ 	uint32_t v = *trig & ~((1u << 0) | (1u << 4));
+ 	*trig = v | (enable ? (1u << 0) : (1u << 4));
+ }
++
++/*
++ * Two panel buffers (boot-arg sweetfb_flip=1). Measured in TWRP on a G950N:
++ * TE every 16.6 ms, frame-done 14.7 ms after it. A copy into the buffer on
++ * display has to fit in the remaining 1.9 ms; it takes about 5 ms, so every
++ * frame missed the next TE and the panel could not show more than 30 per
++ * second. Now the copy goes into the other buffer and the DECON is pointed at
++ * it: IDMA_G0 IN_BASE_ADDR_Y (0x128b1000 + 0x40), then SHADOW_REG_UPDATE_REQ
++ * (0x60), which the DECON latches at the next frame start and then reads back
++ * as 0. The same sequence runs on this panel in the exynos8895-decon DRM
++ * driver of Smig0l/exynos8895_dreamlte; register names are from Samsung's
++ * regs-dpp.h and regs-decon.h.
++ *
++ * The second buffer is in the camera's reserved-memory region, as S-Boot's
++ * own buffer is; nothing uses that region here, and it is below 4 GiB as the
++ * 32-bit base register needs.
++ */
++#define SWEET_FB_BACK_PA        0xcd100000ULL
++#define SWEET_FB_SHADOW_REQ     ((1u << 31) | 0x3fu)    /* global + all windows */
++extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++static vm_offset_t sweet_fb_idma;
++static uint32_t sweet_fb_back_pa;       /* buffer the next frame is drawn into */
++static uint32_t sweet_fb_flip_timeouts;
++
++/* Wait until the last flip is latched: the back buffer is then free. */
++static void
++sweet_fb_flip_wait(void)
++{
++	volatile uint32_t *req = (volatile uint32_t *)(sweet_fb_decon + 0x60);
++	for (unsigned i = 0; i < 50; i++) {
++		if ((*req & SWEET_FB_SHADOW_REQ) == 0) {
++			return;
++		}
++		IOSleep(1);
++	}
++	if (sweet_fb_flip_timeouts++ < 8) {
++		IOLog("S8FLIP: not latched after 50 ms (req 0x%x)\n", *req);
++	}
++}
++
++static void
++sweet_fb_flip_to(uint32_t pa)
++{
++	volatile uint32_t *req = (volatile uint32_t *)(sweet_fb_decon + 0x60);
++	__builtin_arm_dsb(0xf);
++	*(volatile uint32_t *)(sweet_fb_idma + 0x40) = pa;
++	__builtin_arm_dsb(0xf);
++	*req |= SWEET_FB_SHADOW_REQ;
++}
+ #endif
+ 
+ #if defined(DREAMLTE)
+@@ -1158,6 +1247,7 @@ struct s8mali_log {
+ extern "C" void clean_dcache(vm_offset_t addr, unsigned count, int phys);
+ extern "C" void flush_dcache(vm_offset_t addr, unsigned count, int phys);
+ 
++#define S8_BLIT_RT_BASE         0x1a0   /* u64: render target base in the blob (0xcc000000) */
+ #define S8GPU_MALI_PA           0x13900000UL
+ #define S8GPU_PMU_G3D_STAT      0x164840e4UL    /* pd-g3d status, 0xF = on */
+ #define S8GPU_JOB_IRQ_RAWSTAT   0x1000
+@@ -1198,7 +1288,9 @@ static struct {
+ 	IOMemoryDescriptor *md;                 /* not retained: identity only */
+ 	uint32_t id;
+ 	uint64_t len;
++	uint32_t cleans;                        /* presents that cleaned the CPU caches */
+ } s8gpu_slot[S8GPU_SLOTS];
++static unsigned s8gpu_slot_cur;                 /* slot of the last s8gpu_surface_va */
+ static unsigned s8gpu_slot_next;
+ static IOLock *s8gpu_lock;                      /* one job chain at a time */
+ static uint8_t s8gpu_heap_used[S8GPU_HEAP_UNITS];
+@@ -1337,7 +1429,8 @@ s8gpu_init(void)
+ 	}
+ 	s8gpu_pt_used = 1;                              /* page 0: level 0 */
+ 	bool mapped = s8gpu_map(S8_BLIT_BASE_PA, S8_BLIT_RAM_PA, S8_BLIT_SIZE) &&
+-	    s8gpu_map(S8GPU_PANEL_PA, S8GPU_PANEL_PA, (S8GPU_PANEL_SIZE + 4095) & ~4095ULL);
++	    s8gpu_map(S8GPU_PANEL_PA, S8GPU_PANEL_PA, (S8GPU_PANEL_SIZE + 4095) & ~4095ULL) &&
++	    s8gpu_map(SWEET_FB_BACK_PA, SWEET_FB_BACK_PA, (S8GPU_PANEL_SIZE + 4095) & ~4095ULL);
+ 	__builtin_arm_dsb(0xf);
+ 	s8gpu_wr(S8GPU_AS0 + 0x00, (uint32_t)S8GPU_PT_PA);     /* AS_TRANSTAB */
+ 	s8gpu_wr(S8GPU_AS0 + 0x04, (uint32_t)(S8GPU_PT_PA >> 32));
+@@ -1359,6 +1452,34 @@ s8gpu_init(void)
+ 	    s8gpu_ready ? "GPU present on" : "CPU present");
+ }
+ 
++/* Kernel mapping of the second panel buffer, or 0: keep the single buffer. */
++static uintptr_t
++sweet_fb_flip_init(void)
++{
++	int on = 0;
++	if (!PE_parse_boot_argn("sweetfb_flip", &on, sizeof(on)) || on == 0 || !s8gpu_ready) {
++		return 0;
++	}
++	if (sweet_fb_decon == 0) {
++		sweet_fb_decon = ml_io_map(0x12860000, 0x1000);
++	}
++	sweet_fb_idma = ml_io_map(0x128b1000, 0x1000);
++	if (sweet_fb_decon == 0 || sweet_fb_idma == 0) {
++		return 0;
++	}
++	uint32_t y = *(volatile uint32_t *)(sweet_fb_idma + 0x40);
++	uint32_t src = *(volatile uint32_t *)(sweet_fb_idma + 0x10);
++	if (y != (uint32_t)S8GPU_PANEL_PA || src != ((2960u << 16) | 1440u)) {
++		IOLog("S8FLIP: unexpected IDMA state: base 0x%x size 0x%x\n", y, src);
++		return 0;
++	}
++	uintptr_t back = ml_io_map_wcomb(SWEET_FB_BACK_PA, (S8GPU_PANEL_SIZE + 4095) & ~4095ULL);
++	if (back != 0) {
++		sweet_fb_back_pa = (uint32_t)SWEET_FB_BACK_PA;
++	}
++	return back;
++}
++
+ /* GPU address of a surface's bytes, mapping it into a slot if needed. */
+ static uint64_t
+ s8gpu_surface_va(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uint64_t len)
+@@ -1369,6 +1490,7 @@ s8gpu_surface_va(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uint64_t len
+ 	}
+ 	for (unsigned i = 0; i < S8GPU_SLOTS; i++) {
+ 		if (s8gpu_slot[i].md == md && s8gpu_slot[i].id == id && s8gpu_slot[i].len >= span) {
++			s8gpu_slot_cur = i;
+ 			return S8GPU_SLOT_VA + i * S8GPU_SLOT_SIZE + (off - first);
+ 		}
+ 	}
+@@ -1387,6 +1509,8 @@ s8gpu_surface_va(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uint64_t len
+ 	s8gpu_slot[i].md = md;
+ 	s8gpu_slot[i].id = id;
+ 	s8gpu_slot[i].len = span;
++	s8gpu_slot[i].cleans = 0;
++	s8gpu_slot_cur = i;
+ 	IOLog("S8 GPU: surface %u mapped in slot %u (%llu KiB, %u table pages)\n",
+ 	    id, i, (unsigned long long)(span >> 10), s8gpu_pt_used);
+ 	return va + (off - first);
+@@ -1395,7 +1519,7 @@ s8gpu_surface_va(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uint64_t len
+ /* One frame: surface (w x h, bpr) stretched over the panel by the GPU. */
+ static bool
+ s8gpu_present_locked(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_t kva,
+-    uint32_t bpr, uint32_t w, uint32_t h)
++    uint32_t bpr, uint32_t w, uint32_t h, bool gpuDrawn, uint32_t target)
+ {
+ 	if (!s8gpu_ready || (bpr & 15) != 0 || md == NULL) {
+ 		return false;
+@@ -1405,8 +1529,15 @@ s8gpu_present_locked(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_
+ 	if (pa == 0) {
+ 		return false;
+ 	}
+-	/* CoreAnimation drew through the CPU caches. */
+-	clean_dcache((vm_offset_t)kva, (unsigned)need, 0);
++	/*
++	 * CoreAnimation drew through the CPU caches. A surface the GPU draws
++	 * has no CPU writes after its zero fill: cleaning 17 MB for each of
++	 * its frames is only needed until that fill is out of the caches.
++	 */
++	if (!gpuDrawn || s8gpu_slot[s8gpu_slot_cur].cleans < 2) {
++		s8gpu_slot[s8gpu_slot_cur].cleans++;
++		clean_dcache((vm_offset_t)kva, (unsigned)need, 0);
++	}
+ 	/* Fresh job header and payload: the GPU writes its status back. */
+ 	for (unsigned i = 0; i < 0x40 / 4; i++) {
+ 		uint32_t v;
+@@ -1417,6 +1548,8 @@ s8gpu_present_locked(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_
+ 	s8gpu_blob[S8_BLIT_SURF_PTR / 4] = (uint32_t)pa;
+ 	s8gpu_blob[S8_BLIT_SURF_PTR / 4 + 1] = (uint32_t)(pa >> 32);
+ 	s8gpu_blob[S8_BLIT_SURF_STRIDE / 4] = bpr;
++	s8gpu_blob[S8_BLIT_RT_BASE / 4] = target;
++	s8gpu_blob[S8_BLIT_RT_BASE / 4 + 1] = 0;
+ 	uint32_t fw = s8gpu_float(w), fh = s8gpu_float(h);
+ 	uint32_t tc = S8_BLIT_TEXCOORD / 4;     /* corners 0,0 / w,0 / 0,h / w,h */
+ 	s8gpu_blob[tc + 0] = 0;
+@@ -1439,6 +1572,9 @@ s8gpu_present_locked(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_
+ 	s8gpu_wr(S8GPU_JS0 + 0x58, (8u << 16) | (3u << 12) | (3u << 8));
+ 	s8gpu_wr(S8GPU_JS0 + 0x60, 1);                  /* JS_COMMAND_START */
+ 	uint32_t irq = 0;
++	if (sweet_fb_back_pa != 0) {
++		IOSleep(1);                             /* present thread: no need to spin */
++	}
+ 	for (unsigned i = 0; i < 20000; i++) {          /* 200 ms */
+ 		irq = s8gpu_rd(S8GPU_JOB_IRQ_RAWSTAT);
+ 		if (irq & ((1u << 16) | 1u)) {
+@@ -1466,13 +1602,13 @@ s8gpu_present_locked(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_
+ 
+ static bool
+ s8gpu_present(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_t kva,
+-    uint32_t bpr, uint32_t w, uint32_t h)
++    uint32_t bpr, uint32_t w, uint32_t h, bool gpuDrawn, uint32_t target)
+ {
+ 	if (!s8gpu_ready || s8gpu_lock == NULL) {
+ 		return false;
+ 	}
+ 	IOLockLock(s8gpu_lock);
+-	bool ok = s8gpu_present_locked(md, id, off, kva, bpr, w, h);
++	bool ok = s8gpu_present_locked(md, id, off, kva, bpr, w, h, gpuDrawn, target);
+ 	IOLockUnlock(s8gpu_lock);
+ 	return ok;
+ }
+@@ -1865,6 +2001,15 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
++#if defined(DREAMLTE)
++	if (fFlip) {
++		/* The present thread shows it: CoreAnimation goes on at once. */
++		IOLockWakeup(fLock, &fDirty, true);
++		IOLockUnlock(fLock);
++		__atomic_add_fetch(&sweet_fb_stat_swaps, 1, __ATOMIC_RELAXED);
++		return;
++	}
++#endif
+ 	uint64_t now = mach_absolute_time();
+ 	bool copyNow = !fPowerOff && now - fLastPresent >= fMinGap;
+ 	if (copyNow) {
+@@ -1883,16 +2028,63 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	}
+ }
+ 
++/* sweetfb_flip: shows the newest swap, never more than one per panel frame. */
++void
++AppleCLCD::presentThread(void *arg, wait_result_t result)
++{
++	AppleCLCD *fb = (AppleCLCD *)arg;
++	uint8_t *rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
++	(void)result;
++	while (rec != NULL) {
++		IOLockLock(fb->fLock);
++		while (!fb->fDirty || fb->fPowerOff) {
++			IOLockSleep(fb->fLock, &fb->fDirty, THREAD_UNINT);
++		}
++		IOLockUnlock(fb->fLock);
++#if defined(DREAMLTE)
++		sweet_fb_flip_wait();
++#endif
++		IOLockLock(fb->fLock);
++		memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
++		fb->fDirty = false;
++		IOLockUnlock(fb->fLock);
++		fb->present(rec);
++	}
++}
++
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+ 	uint64_t t_wait = mach_absolute_time();
+ 	IOLockLock(fPresentLock);
++	uintptr_t pixels = fPixels;     /* where this frame is drawn */
+ #if defined(DREAMLTE)
+ 	uint64_t t0 = mach_absolute_time();
+-	sweet_fb_wait_frame_done();
+-	sweet_fb_trigger(false);
++	/*
++	 * A frame with a layer over the whole panel goes into the back buffer.
++	 * Anything smaller is drawn over the picture on display, as before.
++	 */
++	bool toBack = false, drawn = false;
++	uint32_t target = (uint32_t)S8GPU_PANEL_PA;
++	if (fFlip) {
++		for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++			const uint8_t *b = rec + 0xc4 + 16 * layer;
++			if ((mask & (1u << layer)) && get32(rec, 0x54 + 4 * layer) != 0 &&
++			    get32(b, 0) == 0 && get32(b, 4) == 0 &&
++			    get32(b, 8) >= fLogicalW && get32(b, 12) >= fLogicalH) {
++				toBack = true;
++			}
++		}
++		target = toBack ? sweet_fb_back_pa :
++		    (sweet_fb_back_pa == (uint32_t)S8GPU_PANEL_PA ? (uint32_t)SWEET_FB_BACK_PA : (uint32_t)S8GPU_PANEL_PA);
++		if (toBack) {
++			pixels = fBackPixels;
++		}
++	} else {
++		sweet_fb_wait_frame_done();
++		sweet_fb_trigger(false);
++	}
+ 	uint64_t t1 = mach_absolute_time();
+ #endif
+ 	uint64_t t_start = mach_absolute_time();
+@@ -1969,11 +2161,13 @@ AppleCLCD::present(const uint8_t *rec)
+ 				    w == (int32_t)fLogicalW && h == (int32_t)fLogicalH &&
+ 				    s8gpu_bgra_layout(s->pixelFormat) &&
+ 				    s8gpu_present(s->memory, s->id, s->offset, src + s->offset, s->bytesPerRow,
+-				    (uint32_t)w, (uint32_t)h)) {
++				    (uint32_t)w, (uint32_t)h, fFlip && s->pixelFormat == 0x62336138, target)) {
++					drawn = true;
+ 					s->release();
+ 					continue;
+ 				}
+-				sweet_fb_scaled_copy(fPixels, fRowBytes, fWidth, fHeight, fLogicalW, fLogicalH,
++				drawn = true;
++				sweet_fb_scaled_copy(pixels, fRowBytes, fWidth, fHeight, fLogicalW, fLogicalH,
+ 				    src + s->offset + (uint64_t)sy * s->bytesPerRow + (uint64_t)sx * 4,
+ 				    s->bytesPerRow, dx, dy, w, h);
+ 			}
+@@ -2026,7 +2220,8 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (src != 0 && bpe == 4 && s8gpu_ready && sx == 0 && sy == 0 && dx == 0 && dy == 0 &&
+ 		    w == (int32_t)fWidth && h == (int32_t)fHeight && s8gpu_bgra_layout(s->pixelFormat)) {
+ 			if (s8gpu_present(s->memory, s->id, s->offset, src + s->offset, s->bytesPerRow,
+-			    (uint32_t)w, (uint32_t)h)) {
++			    (uint32_t)w, (uint32_t)h, fFlip && s->pixelFormat == 0x62336138, target)) {
++				drawn = true;
+ 				s->release();
+ 				continue;
+ 			}
+@@ -2036,8 +2231,11 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ #endif
+ 		if (src != 0 && bpe == 4) {
++#if defined(DREAMLTE)
++			drawn = true;
++#endif
+ 			for (int32_t y = 0; y < h; y++) {
+-				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
++				memcpy((void *)(pixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+ 				    (size_t)w * 4);
+ 			}
+@@ -2045,7 +2243,27 @@ AppleCLCD::present(const uint8_t *rec)
+ 		s->release();
+ 	}
+ #if defined(DREAMLTE)
+-	sweet_fb_trigger(true);
++	if (!fFlip) {
++		sweet_fb_trigger(true);
++	} else if (toBack && drawn) {
++		sweet_fb_flip_to(target);
++		sweet_fb_back_pa = target == (uint32_t)S8GPU_PANEL_PA ? (uint32_t)SWEET_FB_BACK_PA : (uint32_t)S8GPU_PANEL_PA;
++		fBackPixels = fPixels;
++		fPixels = pixels;
++	}
++	if (fFlip) {
++		/* How evenly frames follow each other: the 60 fps goal in numbers. */
++		static uint64_t last, hist[4];
++		static uint32_t shown;
++		uint64_t gap = (t0 - last) / 26000;     /* ms since the last frame */
++		last = t0;
++		hist[gap < 20 ? 0 : gap < 37 ? 1 : gap < 100 ? 2 : 3]++;
++		if (++shown % 300 == 0) {
++			IOLog("S8FLIP: last 300 frames: %llu under 20 ms, %llu under 37, %llu under 100, %llu longer; %u flips not latched\n",
++			    hist[0], hist[1], hist[2], hist[3], sweet_fb_flip_timeouts);
++			hist[0] = hist[1] = hist[2] = hist[3] = 0;
++		}
++	}
+ 	sweet_fb_stat(t0, t1, mach_absolute_time());
+ #endif
+ 	/* S8 timing: copy cost and present rate, every 60 presents (26 MHz timebase) */
+@@ -2216,6 +2434,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 				fFB->fPowerOff = off;
+ 				fFB->fFadeStep = 0;
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
++				IOLockWakeup(fFB->fLock, &fFB->fDirty, true);
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
