@@ -10,7 +10,7 @@ request to /dev/s8mali waited for the running job. Now:
 - 32 surface windows, the longest unused one is replaced.
 
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index e5f316d..3cc492c 100644
+index 357195d..8f3787a 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -51,6 +51,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
@@ -21,7 +21,7 @@ index e5f316d..3cc492c 100644
  #include <sys/proc.h>
  
  enum {
-@@ -1219,6 +1220,13 @@ struct s8mali_log {
+@@ -1218,6 +1219,13 @@ struct s8mali_log {
  #define S8MALI_SUBMIT   _IOWR('M', 4, struct s8mali_submit)
  #define S8MALI_LOG      _IOW('M', 5, struct s8mali_log)
  #define S8MALI_MAP_SURFACE _IOWR('M', 6, struct s8mali_map_surface)
@@ -35,7 +35,7 @@ index e5f316d..3cc492c 100644
  
  #endif
  
-@@ -1256,7 +1264,7 @@ extern "C" void flush_dcache(vm_offset_t addr, unsigned count, int phys);
+@@ -1255,7 +1263,7 @@ extern "C" void flush_dcache(vm_offset_t addr, unsigned count, int phys);
  #define S8GPU_AS0               0x2400
  #define S8GPU_PT_PA             (S8_BLIT_RAM_PA + 0x10000)      /* page-table pool */
  #define S8GPU_PT_PAGES          1024                            /* 4 MiB pool */
@@ -44,7 +44,7 @@ index e5f316d..3cc492c 100644
  #define S8GPU_SLOT_VA           0x100000000ULL
  #define S8GPU_SLOT_SIZE         0x2000000ULL                    /* 32 MiB */
  #define S8GPU_PANEL_PA          0xcc000000ULL
-@@ -1289,10 +1297,27 @@ static struct {
+@@ -1288,10 +1296,27 @@ static struct {
  	uint32_t id;
  	uint64_t len;
  	uint32_t cleans;                        /* presents that cleaned the CPU caches */
@@ -74,7 +74,7 @@ index e5f316d..3cc492c 100644
  static uint8_t s8gpu_heap_used[S8GPU_HEAP_UNITS];
  static struct {
  	IOMemoryMap *map;                       /* the owner's mapping */
-@@ -1325,6 +1350,118 @@ s8gpu_wait(uint32_t off, uint32_t mask, uint32_t want, unsigned us)
+@@ -1324,6 +1349,118 @@ s8gpu_wait(uint32_t off, uint32_t mask, uint32_t want, unsigned us)
  	return (s8gpu_rd(off) & mask) == want;
  }
  
@@ -193,7 +193,7 @@ index e5f316d..3cc492c 100644
  /* IEEE-754 bits of a small positive integer, without FP registers. */
  static uint32_t
  s8gpu_float(uint32_t v)
-@@ -1376,6 +1513,7 @@ s8gpu_map(uint64_t va, uint64_t pa, uint64_t len)
+@@ -1375,6 +1512,7 @@ s8gpu_map(uint64_t va, uint64_t pa, uint64_t len)
  static void
  s8gpu_flush_tlb(void)
  {
@@ -201,7 +201,7 @@ index e5f316d..3cc492c 100644
  	__builtin_arm_dsb(0xf);
  	s8gpu_wr(S8GPU_AS0 + 0x10, 47);                 /* AS_LOCKADDR: 2^48 at 0 */
  	s8gpu_wr(S8GPU_AS0 + 0x14, 0);
-@@ -1383,6 +1521,7 @@ s8gpu_flush_tlb(void)
+@@ -1382,6 +1520,7 @@ s8gpu_flush_tlb(void)
  	s8gpu_wait(S8GPU_AS0 + 0x28, 1, 0, 100000);
  	s8gpu_wr(S8GPU_AS0 + 0x18, 5);                  /* AS_COMMAND_FLUSH_MEM */
  	s8gpu_wait(S8GPU_AS0 + 0x28, 1, 0, 100000);
@@ -209,7 +209,7 @@ index e5f316d..3cc492c 100644
  }
  
  static void
-@@ -1403,6 +1542,8 @@ s8gpu_init(void)
+@@ -1402,6 +1541,8 @@ s8gpu_init(void)
  		return;
  	}
  	s8gpu_lock = IOLockAlloc();
@@ -218,7 +218,7 @@ index e5f316d..3cc492c 100644
  	for (unsigned i = 0; i < S8GPU_ALLOCS; i++) {
  		s8gpu_alloc[i].client = -1;
  	}
-@@ -1491,10 +1632,16 @@ s8gpu_surface_va(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uint64_t len
+@@ -1496,10 +1637,16 @@ s8gpu_surface_va(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uint64_t len
  	for (unsigned i = 0; i < S8GPU_SLOTS; i++) {
  		if (s8gpu_slot[i].md == md && s8gpu_slot[i].id == id && s8gpu_slot[i].len >= span) {
  			s8gpu_slot_cur = i;
@@ -236,7 +236,7 @@ index e5f316d..3cc492c 100644
  	uint64_t va = S8GPU_SLOT_VA + i * S8GPU_SLOT_SIZE;
  	s8gpu_slot[i].md = NULL;
  	for (uint64_t o = 0; o < span; o += 4096) {
-@@ -1510,6 +1657,7 @@ s8gpu_surface_va(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uint64_t len
+@@ -1515,6 +1662,7 @@ s8gpu_surface_va(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uint64_t len
  	s8gpu_slot[i].id = id;
  	s8gpu_slot[i].len = span;
  	s8gpu_slot[i].cleans = 0;
@@ -244,7 +244,7 @@ index e5f316d..3cc492c 100644
  	s8gpu_slot_cur = i;
  	IOLog("S8 GPU: surface %u mapped in slot %u (%llu KiB, %u table pages)\n",
  	    id, i, (unsigned long long)(span >> 10), s8gpu_pt_used);
-@@ -1518,14 +1666,20 @@ s8gpu_surface_va(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uint64_t len
+@@ -1523,14 +1671,20 @@ s8gpu_surface_va(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uint64_t len
  
  /* One frame: surface (w x h, bpr) stretched over the panel by the GPU. */
  static bool
@@ -266,7 +266,7 @@ index e5f316d..3cc492c 100644
  	if (pa == 0) {
  		return false;
  	}
-@@ -1534,10 +1688,10 @@ s8gpu_present_locked(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_
+@@ -1539,10 +1693,10 @@ s8gpu_present_locked(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_
  	 * has no CPU writes after its zero fill: cleaning 17 MB for each of
  	 * its frames is only needed until that fill is out of the caches.
  	 */
@@ -279,7 +279,7 @@ index e5f316d..3cc492c 100644
  	/* Fresh job header and payload: the GPU writes its status back. */
  	for (unsigned i = 0; i < 0x40 / 4; i++) {
  		uint32_t v;
-@@ -1571,18 +1725,10 @@ s8gpu_present_locked(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_
+@@ -1576,18 +1730,10 @@ s8gpu_present_locked(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_
  	/* AS 0, clean+invalidate GPU caches at start and end, priority 8. */
  	s8gpu_wr(S8GPU_JS0 + 0x58, (8u << 16) | (3u << 12) | (3u << 8));
  	s8gpu_wr(S8GPU_JS0 + 0x60, 1);                  /* JS_COMMAND_START */
@@ -301,7 +301,7 @@ index e5f316d..3cc492c 100644
  	if ((irq & 1u) && !(irq & (1u << 16))) {
  		if ((++s8gpu_frames % 300) == 1) {
  			IOLog("S8 GPU: %u frames presented by the GPU (%ux%u stride %u at 0x%llx)\n",
-@@ -1591,8 +1737,7 @@ s8gpu_present_locked(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_
+@@ -1596,8 +1742,7 @@ s8gpu_present_locked(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_
  		return true;
  	}
  	IOLog("S8 GPU: present failed irq=0x%x js0 status=0x%x job exc=0x%x as0 fault=0x%x addr=0x%x\n",
@@ -311,7 +311,7 @@ index e5f316d..3cc492c 100644
  	if (++s8gpu_errors >= 3) {
  		s8gpu_ready = false;
  		IOLog("S8 GPU: GPU present off after %u errors; CPU present\n", s8gpu_errors);
-@@ -1607,10 +1752,7 @@ s8gpu_present(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_t kva,
+@@ -1612,10 +1757,7 @@ s8gpu_present(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_t kva,
  	if (!s8gpu_ready || s8gpu_lock == NULL) {
  		return false;
  	}
@@ -323,7 +323,7 @@ index e5f316d..3cc492c 100644
  }
  
  /*
-@@ -1727,19 +1869,7 @@ s8gpu_user_submit(struct s8mali_submit *s)
+@@ -1732,19 +1874,7 @@ s8gpu_user_submit(struct s8mali_submit *s)
  	s8gpu_wr(js + 0x54, 0);
  	s8gpu_wr(js + 0x58, (8u << 16) | (3u << 12) | (3u << 8));
  	s8gpu_wr(js + 0x60, 1);                         /* JS_COMMAND_START */
@@ -344,7 +344,7 @@ index e5f316d..3cc492c 100644
  	uint64_t ns;
  	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
  	s->elapsed_us = ns / 1000;
-@@ -1855,6 +1985,28 @@ s8gpu_user_ioctl(int client, unsigned long cmd, void *data)
+@@ -1860,6 +1990,28 @@ s8gpu_user_ioctl(int client, unsigned long cmd, void *data)
  		return ENODEV;
  	}
  	int err = 0;
@@ -373,7 +373,7 @@ index e5f316d..3cc492c 100644
  	IOLockLock(s8gpu_lock);
  	switch (cmd) {
  	case S8MALI_INFO: {
-@@ -1883,22 +2035,9 @@ s8gpu_user_ioctl(int client, unsigned long cmd, void *data)
+@@ -1888,22 +2040,9 @@ s8gpu_user_ioctl(int client, unsigned long cmd, void *data)
  		}
  		break;
  	}
@@ -396,7 +396,7 @@ index e5f316d..3cc492c 100644
  	default:
  		err = ENOTTY;
  	}
-@@ -1921,6 +2060,14 @@ s8gpu_user_close(int client)
+@@ -1926,6 +2065,14 @@ s8gpu_user_close(int client)
  		}
  	}
  	IOLockUnlock(s8gpu_lock);
@@ -411,7 +411,7 @@ index e5f316d..3cc492c 100644
  	if (n != 0) {
  		IOLog("S8 MALI: client %d closed, %u allocations freed (%u jobs so far)\n", client, n, s8gpu_user_jobs);
  	}
-@@ -2127,6 +2274,9 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -2132,6 +2279,9 @@ AppleCLCD::present(const uint8_t *rec)
  			OSSafeReleaseNULL(s);
  			continue;
  		}
@@ -421,7 +421,7 @@ index e5f316d..3cc492c 100644
  		uintptr_t src = s->kernelAddress();
  		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
  #if defined(DREAMLTE)
-@@ -2243,6 +2393,7 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -2248,6 +2398,7 @@ AppleCLCD::present(const uint8_t *rec)
  		s->release();
  	}
  #if defined(DREAMLTE)
