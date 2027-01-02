@@ -1,0 +1,371 @@
+dreamlte: keep the values that iOS sets on a surface
+
+On top of 0164. CoreVideo stores the "extended pixels" of a picture twice: in
+the creation properties and with IOSurfaceSetValue ("ExtendedPixelsLeft",
+"...Right", "...Top", "...Bottom"). A process that gets the surface from
+another one reads the second form first, and for a picture of one plane it
+does not find the first form at all (written into IOSurfacePlaneInfo[0], read
+at the top level). Set requests were ignored, so mediaserverd still saw 0 for
+the alpha part of a HEIC picture ("OOB destination for 512x512 tile ... with
+0/0 edge") and pictures with alpha were not shown: 4 of the 5 pictures of the
+default wallpaper.
+
+- selector 9 (IOSurfaceClientSetValue) adds one value or a dictionary,
+  selector 11 (IOSurfaceClientRemoveValue) removes one or all; both answer
+  with the new value seed, (old + 2) | 1, as the library expects;
+- the values are replaced by a changed copy under sweet_surface_lock, so a
+  reader never sees a half-changed dictionary; the creation properties stay;
+- struct input is read by one function for create and set.
+Bulk attachments (selector 27, colour) are still ignored.
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 7f48210..d28a7e0 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -12,8 +12,12 @@
+  *   sel 4   lookup by id: scalar [id], struct out = lock result
+  *   sel 34  lookup by mach port: scalar [port name], struct out = lock result
+  *   sel 35  create mach port: scalars [id, options], scalar out [port name]
++ *   sel 9   set values: struct in = u32 id, u32, serialized array: value and
++ *           key, or one dictionary; struct out = u32 value seed
+  *   sel 10  copy values: struct in = u32 id, u32, key ("": all of them),
+  *           struct out = u32, u32 value seed, serialized values
++ *   sel 11  remove a value: struct in = u32 id, u32, key ("": all of them),
++ *           struct out = u32 value seed
+  *   traps   0/1 use count +/- (id, category), 2 lock / 3 unlock
+  *           (id, options, &seed), 4/5 release (id)
+  *
+@@ -24,8 +28,8 @@
+  * into each task that creates or looks it up; mappings are counted per
+  * client and dropped on release or close.
+  *
+- * Values, notifications, accelerators and shared events are accepted and
+- * ignored (logged once per selector).
++ * Bulk attachments (colour), notifications, accelerators and shared events
++ * are accepted and ignored (logged once per selector).
+  */
+ #include "SweetSurface.h"
+ 
+@@ -46,7 +50,9 @@
+ enum {
+ 	kSweetSurfaceCreate             = 0,
+ 	kSweetSurfaceLookup             = 4,
++	kSweetSurfaceSetValue           = 9,
+ 	kSweetSurfaceCopyValue          = 10,
++	kSweetSurfaceRemoveValue        = 11,
+ 	kSweetSurfaceLimits             = 13,
+ 	kSweetSurfaceLookupFromPort     = 34,
+ 	kSweetSurfaceCreatePort         = 35,
+@@ -71,6 +77,7 @@ enum {
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
+ #define SWEET_SURFACE_STATE_VALUE_SEED  0x20    /* u32: changes with the values */
+ #define SWEET_SURFACE_STATE_VALUE_SIZE  0x28    /* u32: bytes to ask for, 0: no values */
++#define SWEET_SURFACE_MAX_VALUES        256     /* entries set on one surface */
+ #define kIOSurfaceLockReadOnly          0x1
+ 
+ static IOLock       *sweet_surface_lock;
+@@ -79,6 +86,7 @@ static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
+ static uint32_t      sweet_surface_next_id = 1;
+ static uint32_t      sweet_surface_creates_logged;
+ static uint32_t      sweet_surface_copies_logged;
++static uint32_t      sweet_surface_sets_logged;
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
+@@ -419,6 +427,8 @@ class IOSurfaceRootUserClient : public IOUserClient {
+ 	IOReturn returnSurface(SweetSurface *s, IOExternalMethodArguments *args);
+ 	IOReturn create(IOExternalMethodArguments *args);
+ 	IOReturn copyValue(IOExternalMethodArguments *args);
++	IOReturn setValue(IOExternalMethodArguments *args);
++	IOReturn removeValue(IOExternalMethodArguments *args);
+ 
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+@@ -632,6 +642,43 @@ sweet_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
+ 	return kIOReturnSuccess;
+ }
+ 
++/*
++ * Struct input, inline or (from 4 KiB on) in a descriptor. *copy is a buffer
++ * the caller frees with IOFreeData(*copy, *len), or NULL.
++ */
++static IOReturn
++sweet_struct_in(IOExternalMethodArguments *args, const char **buf, uint32_t *len, char **copy)
++{
++	IOMemoryDescriptor *md = args->structureInputDescriptor;
++	*buf = (const char *)args->structureInput;
++	*len = args->structureInputSize;
++	*copy = NULL;
++	if (md == NULL) {
++		return kIOReturnSuccess;
++	}
++	*len = (uint32_t)md->getLength();
++	if (*len == 0 || md->getLength() > SWEET_SURFACE_MAX_PROPS) {
++		return kIOReturnBadArgument;
++	}
++	char *b = (char *)IOMallocData(*len);
++	if (b == NULL) {
++		return kIOReturnNoMemory;
++	}
++	IOReturn ret = md->prepare();
++	if (ret == kIOReturnSuccess) {
++		if (md->readBytes(0, b, *len) != *len) {
++			ret = kIOReturnVMError;
++		}
++		md->complete();
++	}
++	if (ret != kIOReturnSuccess) {
++		IOFreeData(b, *len);
++		return ret;
++	}
++	*buf = *copy = b;
++	return kIOReturnSuccess;
++}
++
+ /* Map s for this client and answer with its lock result. Takes s's user count. */
+ IOReturn
+ IOSurfaceRootUserClient::returnSurface(SweetSurface *s, IOExternalMethodArguments *args)
+@@ -663,28 +710,12 @@ IOSurfaceRootUserClient::returnSurface(SweetSurface *s, IOExternalMethodArgument
+ IOReturn
+ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ {
+-	const char *buf = (const char *)args->structureInput;
+-	uint32_t len = args->structureInputSize;
+-	char *copy = NULL;
+-	IOReturn ret;
+-
+-	if (args->structureInputDescriptor != NULL) {
+-		len = (uint32_t)args->structureInputDescriptor->getLength();
+-		if (len == 0 || len > SWEET_SURFACE_MAX_PROPS) {
+-			return kIOReturnBadArgument;
+-		}
+-		copy = (char *)IOMallocData(len);
+-		if (copy == NULL) {
+-			return kIOReturnNoMemory;
+-		}
+-		ret = args->structureInputDescriptor->prepare();
+-		if (ret != kIOReturnSuccess) {
+-			IOFreeData(copy, len);
+-			return ret;
+-		}
+-		args->structureInputDescriptor->readBytes(0, copy, len);
+-		args->structureInputDescriptor->complete();
+-		buf = copy;
++	const char *buf;
++	uint32_t len;
++	char *copy;
++	IOReturn ret = sweet_struct_in(args, &buf, &len, &copy);
++	if (ret != kIOReturnSuccess) {
++		return ret;
+ 	}
+ 	OSObject *obj = (buf != NULL && len > 0) ? OSUnserializeXML(buf, len) : NULL;
+ 	if (copy != NULL) {
+@@ -716,7 +747,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		if (s->values == NULL || !s->values->setObject("CreationProperties", props)) {
+ 			ret = kIOReturnNoMemory;
+ 		} else {
+-			put32(state, SWEET_SURFACE_STATE_VALUE_SEED, 1);
++			s->valueSeed = 1;
++			put32(state, SWEET_SURFACE_STATE_VALUE_SEED, s->valueSeed);
+ 			put32(state, SWEET_SURFACE_STATE_VALUE_SIZE, len + 64);
+ 		}
+ 	}
+@@ -773,9 +805,16 @@ IOSurfaceRootUserClient::copyValue(IOExternalMethodArguments *args)
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
+-	const OSMetaClassBase *what = s->values;
++	IOLockLock(sweet_surface_lock);
++	OSDictionary *values = s->values;       /* a set replaces it, see changeValues */
++	uint32_t seed = s->valueSeed;
++	if (values != NULL) {
++		values->retain();
++	}
++	IOLockUnlock(sweet_surface_lock);
++	const OSMetaClassBase *what = values;
+ 	if (what != NULL && in[8] != 0) {
+-		what = s->values->getObject(in + 8);
++		what = values->getObject(in + 8);
+ 	}
+ 	IOReturn ret = kIOReturnNotFound;
+ 	uint32_t len = 0;
+@@ -786,7 +825,7 @@ IOSurfaceRootUserClient::copyValue(IOExternalMethodArguments *args)
+ 			len = 8 + ser->getLength();
+ 			uint8_t *out = (uint8_t *)IOMallocZeroData(len);
+ 			if (out != NULL) {
+-				put32(out, 4, 1);               /* the seed, see create() */
++				put32(out, 4, seed);
+ 				memcpy(out + 8, ser->text(), len - 8);
+ 				ret = sweet_struct_out(args, out, len);
+ 				IOFreeData(out, len);
+@@ -794,6 +833,7 @@ IOSurfaceRootUserClient::copyValue(IOExternalMethodArguments *args)
+ 		}
+ 		OSSafeReleaseNULL(ser);
+ 	}
++	OSSafeReleaseNULL(values);
+ 	s->release();
+ 	if (sweet_surface_copies_logged < 12) {
+ 		char name[32];
+@@ -804,6 +844,128 @@ IOSurfaceRootUserClient::copyValue(IOExternalMethodArguments *args)
+ 	return ret;
+ }
+ 
++/*
++ * Replace the values of s by a changed copy: readers keep the dictionary they
++ * hold. add: these entries; else remove key (NULL: everything). The creation
++ * properties always stay. Returns the new seed, which the library expects to
++ * be (old + 2) | 1 when nobody else changed the values, or 0.
++ */
++static uint32_t
++sweet_surface_change_values(SweetSurface *s, OSDictionary *add, const char *key)
++{
++	static const char *const kCreation = "CreationProperties";
++	uint32_t seed = 0;
++	IOLockLock(sweet_surface_lock);
++	OSDictionary *old = s->values, *next;
++	OSObject *creation = old != NULL ? old->getObject(kCreation) : NULL;
++	if (add == NULL && key == NULL) {
++		next = OSDictionary::withCapacity(1);
++	} else {
++		next = old != NULL ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(4);
++	}
++	bool ok = next != NULL;
++	if (ok && add != NULL) {
++		ok = next->merge(add) && next->getCount() <= SWEET_SURFACE_MAX_VALUES;
++	} else if (ok && key != NULL) {
++		next->removeObject(key);
++	}
++	if (ok && creation != NULL) {
++		ok = next->setObject(kCreation, creation);
++	} else if (ok) {
++		next->removeObject(kCreation);
++	}
++	if (ok) {
++		uint8_t *state = (uint8_t *)s->state->getBytesNoCopy();
++		uint32_t size;
++		seed = s->valueSeed = (s->valueSeed + 2) | 1;
++		s->values = next;
++		next = old;
++		/* Only a first guess: the library asks again with more room. */
++		memcpy(&size, state + SWEET_SURFACE_STATE_VALUE_SIZE, 4);
++		if (size == 0) {
++			put32(state, SWEET_SURFACE_STATE_VALUE_SIZE, 4096);
++		}
++		put32(state, SWEET_SURFACE_STATE_VALUE_SEED, seed);
++	}
++	IOLockUnlock(sweet_surface_lock);
++	OSSafeReleaseNULL(next);
++	return seed;
++}
++
++/* IOSurfaceClientSetValue: CoreVideo also keeps the extended pixels of a picture here. */
++IOReturn
++IOSurfaceRootUserClient::setValue(IOExternalMethodArguments *args)
++{
++	const char *buf;
++	uint32_t len, id = 0, seed = 0;
++	char *copy;
++	IOReturn ret = sweet_struct_in(args, &buf, &len, &copy);
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	OSObject *obj = NULL;
++	if (buf != NULL && len > 8) {
++		memcpy(&id, buf, 4);
++		obj = OSUnserializeXML(buf + 8, len - 8);
++	}
++	if (copy != NULL) {
++		IOFreeData(copy, len);
++	}
++	OSArray *list = OSDynamicCast(OSArray, obj);
++	OSDictionary *add = NULL;
++	OSString *key = NULL;
++	if (list != NULL && list->getCount() == 1) {
++		add = OSDynamicCast(OSDictionary, list->getObject(0));
++		if (add != NULL) {
++			add->retain();
++		}
++	} else if (list != NULL && list->getCount() == 2) {
++		key = OSDynamicCast(OSString, list->getObject(1));
++		add = key != NULL ? OSDictionary::withCapacity(1) : NULL;
++		if (add != NULL && !add->setObject(key, list->getObject(0))) {
++			OSSafeReleaseNULL(add);
++		}
++	}
++	ret = kIOReturnBadArgument;
++	if (add != NULL) {
++		SweetSurface *s = sweet_surface_held(fLock, fRefs, id);
++		ret = kIOReturnNotFound;
++		if (s != NULL) {
++			seed = sweet_surface_change_values(s, add, NULL);
++			ret = seed != 0 ? sweet_struct_out(args, &seed, sizeof(seed)) : kIOReturnNoMemory;
++			s->release();
++		}
++	}
++	if (sweet_surface_sets_logged < 24 || (ret != kIOReturnSuccess && sweet_surface_sets_logged < 48)) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		sweet_surface_sets_logged++;
++		IOLog("SWEET SURF: %s sets %s (%u bytes) -> 0x%x seed %u\n", name,
++		    key != NULL ? key->getCStringNoCopy() : "values", len, ret, seed);
++	}
++	OSSafeReleaseNULL(add);
++	OSSafeReleaseNULL(obj);
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::removeValue(IOExternalMethodArguments *args)
++{
++	const char *in = (const char *)args->structureInput;
++	uint32_t size = args->structureInputSize, id, seed;
++	if (in == NULL || size < 9 || in[size - 1] != 0) {
++		return kIOReturnBadArgument;
++	}
++	memcpy(&id, in, 4);
++	SweetSurface *s = sweet_surface_held(fLock, fRefs, id);
++	if (s == NULL) {
++		return kIOReturnNotFound;
++	}
++	seed = sweet_surface_change_values(s, NULL, in[8] != 0 ? in + 8 : NULL);
++	s->release();
++	return seed != 0 ? sweet_struct_out(args, &seed, sizeof(seed)) : kIOReturnNoMemory;
++}
++
+ IOReturn
+ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+@@ -825,6 +987,10 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 	case kSweetSurfaceCopyValue:
+ 		sweet_surf_log_once("sel", selector);
+ 		return copyValue(args);
++	case kSweetSurfaceSetValue:
++		return setValue(args);
++	case kSweetSurfaceRemoveValue:
++		return removeValue(args);
+ 	case kSweetSurfaceLookup: {
+ 		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
+ 		IOReturn ret = kIOReturnNotFound;
+@@ -859,7 +1025,7 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		return kIOReturnSuccess;
+ 	}
+ 	default:
+-		/* Values, notifications, ownership, timestamps...: accept and ignore. */
++		/* Bulk attachments, notifications, ownership, timestamps...: accept and ignore. */
+ 		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+ 			args->scalarOutput[i] = 0;
+ 		}
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 67a428d..7bce68d 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -40,7 +40,8 @@ public:
+ 	IOOptionBits              mapCache;     /* cache mode for user mappings */
+ 	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
+-	OSDictionary             *values;       /* never changes once published, or NULL */
++	OSDictionary             *values;       /* or NULL; replaced, never changed (sweet_surface_lock) */
++	uint32_t                  valueSeed;    /* of values; also in the state page */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
