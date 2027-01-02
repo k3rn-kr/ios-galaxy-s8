@@ -1,0 +1,47 @@
+dreamlte: 448 MiB of GPU memory in the low RAM bank
+
+All iOS programs share /dev/s8mali's memory. 256 MiB were not enough: on boot
+metal6k 108 allocations of 16-59 MiB were refused and 28 drawing passes were
+lost. The memory is now 0x94000000-0xafffffff. XNU lives in the high bank,
+and the firmware reserves nothing there (TWRP /proc/iomem; TIMA starts at
+0xb1000000). 0x92000000-0x921fffff stays free: TWRP's ramoops zones, where
+the loader and XNU keep the boot log. The page table pool (1024 pages) still
+fits: 224 pages for this memory, 512 for the surface windows.
+
+The high bank below S8_BLIT_RAM_PA is free for XNU again: S8_DRAM_MIB=2040.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index d55a7d1..b46daab 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1268,21 +1268,19 @@ extern "C" void flush_dcache(vm_offset_t addr, unsigned count, int phys);
+ #define S8GPU_SLOT_SIZE         0x2000000ULL                    /* 32 MiB */
+ #define S8GPU_PANEL_PA          0xcc000000ULL
+ #define S8GPU_PANEL_SIZE        (5760ULL * 2960)
+-/* GPU memory for iOS programs (/dev/s8mali): free RAM of the high bank,
+- * mapped GPU VA = PA. */
+ /*
+- * 0x8b0000000 (512 MiB) was free with XNU on 512 MiB; with XNU on most of
+- * the bank (S8_DRAM_MIB=2040) it is XNU's memory and the first Metal boot
+- * panicked in pmap_enter_pv ("IOMemoryDescriptor physical with managed
+- * page 0x8b0000000"). The heap is now the 256 MiB below the blob/page
+- * tables (S8_BLIT_RAM_PA): boot with S8_DRAM_MIB<=1784 when /dev/s8mali
+- * is used (s8metal=1).
++ * GPU memory for iOS programs (/dev/s8mali), mapped GPU VA = PA. All of them
++ * share it: 256 MiB below S8_BLIT_RAM_PA ran out (boot metal6k: 108 refused
++ * allocations, lost drawing passes), and it cost XNU 256 MiB of its bank.
++ * This is RAM of the low bank, which XNU does not manage and the phone's
++ * firmware does not reserve (TWRP /proc/iomem: TIMA starts at 0xb1000000).
++ * Keep off 0x92000000-0x921fffff: TWRP's ramoops zones with the boot log.
+  */
+-#define S8GPU_HEAP_SIZE         0x10000000ULL                   /* 256 MiB */
+-#define S8GPU_HEAP_PA           (S8_BLIT_RAM_PA - S8GPU_HEAP_SIZE)  /* 0x8ef800000 */
++#define S8GPU_HEAP_PA           0x94000000ULL
++#define S8GPU_HEAP_SIZE         0x1c000000ULL                   /* 448 MiB */
+ #define S8GPU_HEAP_UNIT         0x10000ULL                      /* 64 KiB */
+ #define S8GPU_HEAP_UNITS        (S8GPU_HEAP_SIZE / S8GPU_HEAP_UNIT)
+-#define S8GPU_ALLOCS            256
++#define S8GPU_ALLOCS            1024
+ 
+ static volatile uint32_t *s8gpu_regs;
+ static volatile uint32_t *s8gpu_blob;

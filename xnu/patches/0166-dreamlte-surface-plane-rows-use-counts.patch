@@ -1,0 +1,229 @@
+dreamlte: surfaces with planes have a row length, and use counts
+
+IOSurface.framework of iOS 16.7 reads the bytes per row of plane i at
+IOSurfaceClient + 0xe0 + i * 0x80, i.e. at +0x10 of the plane's entry in the
+create/lookup result (IOSurfaceClientGetBytesPerRowOfPlane); this port wrote
+it at +0x08. Every surface with planes had rows of 0 bytes for programs:
+
+- HEIC: the decoder writes the alpha part (L008, one plane) with a stride of
+  0, and CMPhoto copies it into the picture with a stride of 0: a transparent
+  picture. This is why the default wallpaper showed only its blue gradient;
+  the colour part (420f, two planes) of all HEIC pictures was wrong too.
+- "MTL IOSurface 25 texture 650x684 fmt 10 plane 0 bpr 0" in the log of
+  boot metal6k: VideoToolbox's Metal scaler had nothing to work with.
+
+Width, height, offset, size, bytes per element and element size were right
+(compared with all getters of the framework).
+
+The use count traps (0 and 1) did nothing, so IOSurfaceIsInUse was always
+false: a buffer pool or a layer's backing store could hand out a surface that
+another program still read or showed. Each client's counts are now added to
+the two counters at state + 0x18 and taken back when it forgets the surface
+or ends.
+
+Bulk attachments (selector 27, colour) are still not applied; the first 32
+requests are logged.
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index d28a7e0..0b3de9a 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -28,7 +28,7 @@
+  * into each task that creates or looks it up; mappings are counted per
+  * client and dropped on release or close.
+  *
+- * Bulk attachments (colour), notifications, accelerators and shared events
++ * Bulk attachments (colour, sel 27), notifications, accelerators and shared events
+  * are accepted and ignored (logged once per selector).
+  */
+ #include "SweetSurface.h"
+@@ -54,6 +54,7 @@ enum {
+ 	kSweetSurfaceCopyValue          = 10,
+ 	kSweetSurfaceRemoveValue        = 11,
+ 	kSweetSurfaceLimits             = 13,
++	kSweetSurfaceSetBulk            = 27,
+ 	kSweetSurfaceLookupFromPort     = 34,
+ 	kSweetSurfaceCreatePort         = 35,
+ };
+@@ -75,6 +76,8 @@ enum {
+ #define SWEET_SURFACE_ROW_ALIGN         64
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
++#define SWEET_SURFACE_STATE_USE         0x18    /* u32[2] in the state page: users by category */
++#define SWEET_SURFACE_USE_CATEGORIES    2
+ #define SWEET_SURFACE_STATE_VALUE_SEED  0x20    /* u32: changes with the values */
+ #define SWEET_SURFACE_STATE_VALUE_SIZE  0x28    /* u32: bytes to ask for, 0: no values */
+ #define SWEET_SURFACE_MAX_VALUES        256     /* entries set on one surface */
+@@ -87,6 +90,7 @@ static uint32_t      sweet_surface_next_id = 1;
+ static uint32_t      sweet_surface_creates_logged;
+ static uint32_t      sweet_surface_copies_logged;
+ static uint32_t      sweet_surface_sets_logged;
++static uint32_t      sweet_surface_bulk_logged;
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
+@@ -373,19 +377,44 @@ public:
+ 	IOMemoryMap  *data;
+ 	IOMemoryMap  *state;
+ 	uint32_t      count;
++	int32_t       used[SWEET_SURFACE_USE_CATEGORIES];       /* this client's use counts */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
++	void changeUse(uint32_t category, int32_t by);
+ };
+ 
+ OSDefineMetaClassAndStructors(SweetSurfaceRef, OSObject);
+ 
++/*
++ * IOSurfaceIsInUse in every process reads these counters: buffer pools and
++ * layer backing stores take another buffer while somebody uses this one.
++ * The framework traps only when its own count leaves or reaches 0. Two
++ * threads can arrive here in the wrong order, so a client's count may be -1
++ * for a moment; only the part above 0 is visible. fLock held, or last user.
++ */
++void
++SweetSurfaceRef::changeUse(uint32_t category, int32_t by)
++{
++	int32_t before = used[category], after = before + by;
++	used[category] = after;
++	int32_t visible = (after > 0 ? after : 0) - (before > 0 ? before : 0);
++	if (visible != 0) {
++		uint8_t *page = (uint8_t *)surface->state->getBytesNoCopy();
++		OSAddAtomic(visible, (volatile SInt32 *)(void *)(page + SWEET_SURFACE_STATE_USE +
++		    category * sizeof(uint32_t)));
++	}
++}
++
+ void
+ SweetSurfaceRef::free()
+ {
+ 	OSSafeReleaseNULL(data);
+ 	OSSafeReleaseNULL(state);
+ 	if (surface != NULL) {
++		for (uint32_t c = 0; c < SWEET_SURFACE_USE_CATEGORIES; c++) {
++			changeUse(c, -used[c]);         /* the program ended or forgot it */
++		}
+ 		sweet_surface_put(surface);
+ 		surface->release();
+ 		surface = NULL;
+@@ -429,6 +458,7 @@ class IOSurfaceRootUserClient : public IOUserClient {
+ 	IOReturn copyValue(IOExternalMethodArguments *args);
+ 	IOReturn setValue(IOExternalMethodArguments *args);
+ 	IOReturn removeValue(IOExternalMethodArguments *args);
++	void logBulk(IOExternalMethodArguments *args);
+ 
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+@@ -439,7 +469,9 @@ public:
+ 	    void *reference) APPLE_KEXT_OVERRIDE;
+ 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
+ 
+-	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
++	IOReturn changeUse(void *id, void *category, int32_t by);
++	IOReturn trapIncrementUse(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapDecrementUse(void *id, void *category, void *, void *, void *, void *);
+ 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+@@ -609,8 +641,8 @@ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
+ 		const struct sweet_surface_plane *pl = &s->planes[i];
+ 		put32(p, 0x00, pl->width);
+ 		put32(p, 0x04, pl->height);
+-		put32(p, 0x08, pl->bytesPerRow);
+ 		put32(p, 0x0c, pl->offset);
++		put32(p, 0x10, pl->bytesPerRow);        /* read at IOSurfaceClient + 0xe0 */
+ 		put32(p, 0x14, pl->size);
+ 		memcpy(p + 0x18, &pl->bytesPerElement, 2);
+ 		p[0x1a] = pl->elementWidth;
+@@ -966,6 +998,31 @@ IOSurfaceRootUserClient::removeValue(IOExternalMethodArguments *args)
+ 	return seed != 0 ? sweet_struct_out(args, &seed, sizeof(seed)) : kIOReturnNoMemory;
+ }
+ 
++/*
++ * IOSurfaceClientSetBulkAttachments: 0x70 bytes of attachments (they belong at
++ * state + 0x30), u64 size, u64 mask of the changed fields, u32 id. Bytes 56-63
++ * are one-byte fields (mask bits 3-10; colour primaries, transfer function,
++ * matrix...). Not applied yet: only the first requests are written down.
++ */
++void
++IOSurfaceRootUserClient::logBulk(IOExternalMethodArguments *args)
++{
++	const uint8_t *in = (const uint8_t *)args->structureInput;
++	uint64_t mask, fields;
++	uint32_t id;
++	if (in == NULL || args->structureInputSize < 0x84 || sweet_surface_bulk_logged >= 32) {
++		return;
++	}
++	sweet_surface_bulk_logged++;
++	memcpy(&fields, in + 56, 8);
++	memcpy(&mask, in + 0x78, 8);
++	memcpy(&id, in + 0x80, 4);
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	IOLog("SWEET SURF: %s bulk attachments of id %u: mask 0x%llx, bytes 56-63 %016llx\n", name, id,
++	    mask, fields);
++}
++
+ IOReturn
+ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+@@ -1024,8 +1081,11 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		sweet_surf_log_once("sel", selector);
+ 		return kIOReturnSuccess;
+ 	}
++	case kSweetSurfaceSetBulk:
++		logBulk(args);
++		return kIOReturnSuccess;
+ 	default:
+-		/* Bulk attachments, notifications, ownership, timestamps...: accept and ignore. */
++		/* Notifications, ownership, timestamps...: accept and ignore. */
+ 		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+ 			args->scalarOutput[i] = 0;
+ 		}
+@@ -1038,10 +1098,31 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ }
+ 
+ IOReturn
+-IOSurfaceRootUserClient::trapUseCount(__unused void *id, __unused void *category,
+-    void *, void *, void *, void *)
++IOSurfaceRootUserClient::changeUse(void *id, void *category, int32_t by)
+ {
+-	return kIOReturnSuccess;
++	uintptr_t c = (uintptr_t)category;
++	if (c >= SWEET_SURFACE_USE_CATEGORIES) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, NULL);
++	if (ref != NULL) {
++		ref->changeUse((uint32_t)c, by);
++	}
++	IOLockUnlock(fLock);
++	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapIncrementUse(void *id, void *category, void *, void *, void *, void *)
++{
++	return changeUse(id, category, 1);
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapDecrementUse(void *id, void *category, void *, void *, void *, void *)
++{
++	return changeUse(id, category, -1);
+ }
+ 
+ static IOReturn
+@@ -1114,8 +1195,8 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ }
+ 
+ static IOExternalTrap sweet_surface_traps[] = {
+-	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapIncrementUse },
++	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDecrementUse },
+ 	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
+ 	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
+ 	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
