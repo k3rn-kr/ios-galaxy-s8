@@ -1,0 +1,267 @@
+dreamlte: never draw into a picture on its way to the panel
+
+On top of 0162. CoreAnimation has two display surfaces. Once SwapEnd returned
+at once, it began the next frame in a surface whose swap was still queued or
+waiting for its jobs; the panel copy gave up after 100 ms and showed a half
+drawn frame (flicker when pages slide). Now:
+- marking a surface busy waits while the newest swap or the running panel copy
+  shows it, before the new jobs count;
+- a swap waits until the one before it was taken, so frames are not drawn to
+  be dropped;
+- the panel copy waits 250 ms for the jobs of its surface;
+- the S8FLIP line counts late surfaces and holds.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 8f3787a..d55a7d1 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1315,8 +1315,13 @@ static struct {
+ 	int client;
+ 	int pending;                            /* 0: entry free */
+ } s8gpu_busy[64];
+-static uint32_t s8gpu_reading;
+-static uint32_t s8gpu_busy_timeouts;
++/*
++ * CoreAnimation draws into two surfaces in turn. One that is queued for the
++ * panel (the newest swap) or being copied to it must not be drawn into: the
++ * panel would show the next frame half drawn.
++ */
++static uint32_t s8gpu_queued[SWEET_FB_LAYERS], s8gpu_taken[SWEET_FB_LAYERS];
++static uint32_t s8gpu_busy_timeouts, s8gpu_hold_waits, s8gpu_hold_timeouts;
+ static uint8_t s8gpu_heap_used[S8GPU_HEAP_UNITS];
+ static struct {
+ 	IOMemoryMap *map;                       /* the owner's mapping */
+@@ -1378,6 +1383,62 @@ s8gpu_wait_job(uint32_t bits, unsigned ms)
+ 	return irq;
+ }
+ 
++/* The ids of the surfaces a swap record shows; NULL: none. */
++static void
++s8gpu_swap_ids(const uint8_t *rec, uint32_t *ids)
++{
++	uint32_t mask = 0;
++	if (rec != NULL) {
++		memcpy(&mask, rec + 0x104, 4);
++	}
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++		ids[layer] = 0;
++		if (mask & (1u << layer)) {
++			memcpy(&ids[layer], rec + 0x54 + 4 * layer, 4);
++		}
++	}
++}
++
++/* rec is the newest swap, waiting for the present thread (NULL: none waits). */
++static void
++s8gpu_queue_swap(const uint8_t *rec)
++{
++	if (s8gpu_busy_lock == NULL) {
++		return;
++	}
++	IOLockLock(s8gpu_busy_lock);
++	s8gpu_swap_ids(rec, s8gpu_queued);
++	IOLockWakeup(s8gpu_busy_lock, &s8gpu_busy, false);
++	IOLockUnlock(s8gpu_busy_lock);
++}
++
++/* The present thread shows rec from now on (NULL: done with it). */
++static void
++s8gpu_take_swap(const uint8_t *rec)
++{
++	if (s8gpu_busy_lock == NULL) {
++		return;
++	}
++	IOLockLock(s8gpu_busy_lock);
++	s8gpu_swap_ids(rec, s8gpu_taken);
++	if (rec != NULL) {
++		s8gpu_swap_ids(NULL, s8gpu_queued);
++	}
++	IOLockWakeup(s8gpu_busy_lock, &s8gpu_busy, false);
++	IOLockUnlock(s8gpu_busy_lock);
++}
++
++static bool
++s8gpu_held(uint32_t id)
++{
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++		if (s8gpu_queued[layer] == id || s8gpu_taken[layer] == id) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ static int
+ s8gpu_busy_change(int client, uint32_t id, int32_t pending)
+ {
+@@ -1385,6 +1446,24 @@ s8gpu_busy_change(int client, uint32_t id, int32_t pending)
+ 		return EINVAL;
+ 	}
+ 	IOLockLock(s8gpu_busy_lock);
++	if (pending > 0 && s8gpu_held(id)) {
++		/*
++		 * Do not draw over a picture on its way to the panel. Before the
++		 * count goes up: the present thread waits for the jobs that are
++		 * already counted. Bounded, should a swap never be shown.
++		 */
++		AbsoluteTime until;
++		clock_interval_to_deadline(300, kMillisecondScale, &until);
++		s8gpu_hold_waits++;
++		while (s8gpu_held(id)) {
++			if (IOLockSleepDeadline(s8gpu_busy_lock, &s8gpu_busy, until, THREAD_UNINT) == THREAD_TIMED_OUT) {
++				if (s8gpu_hold_timeouts++ < 8) {
++					IOLog("S8 GPU: surface %u still on its way to the panel after 300 ms\n", id);
++				}
++				break;
++			}
++		}
++	}
+ 	int slot = -1;
+ 	for (int i = 0; i < 64; i++) {
+ 		if (s8gpu_busy[i].pending > 0 && s8gpu_busy[i].id == id && s8gpu_busy[i].client == client) {
+@@ -1399,20 +1478,12 @@ s8gpu_busy_change(int client, uint32_t id, int32_t pending)
+ 	if (slot < 0 || (pending < 0 && s8gpu_busy[slot].pending <= 0)) {
+ 		err = ENOENT;
+ 	} else if (pending > 0) {
+-		/* Do not draw over a picture on its way to the panel. */
+-		AbsoluteTime until;
+-		clock_interval_to_deadline(50, kMillisecondScale, &until);
+ 		if (s8gpu_busy[slot].pending <= 0) {
+ 			s8gpu_busy[slot].id = id;
+ 			s8gpu_busy[slot].client = client;
+ 			s8gpu_busy[slot].pending = 0;
+ 		}
+ 		s8gpu_busy[slot].pending++;
+-		while (s8gpu_reading == id) {
+-			if (IOLockSleepDeadline(s8gpu_busy_lock, &s8gpu_busy, until, THREAD_UNINT) == THREAD_TIMED_OUT) {
+-				break;
+-			}
+-		}
+ 	} else if (--s8gpu_busy[slot].pending == 0) {
+ 		IOLockWakeup(s8gpu_busy_lock, &s8gpu_busy, false);
+ 	}
+@@ -1420,7 +1491,7 @@ s8gpu_busy_change(int client, uint32_t id, int32_t pending)
+ 	return err;
+ }
+ 
+-/* The panel copy is about to read surface id: wait for its jobs (100 ms at most). */
++/* The panel copy is about to read surface id: wait for its jobs (250 ms at most). */
+ static void
+ s8gpu_read_begin(uint32_t id)
+ {
+@@ -1428,7 +1499,7 @@ s8gpu_read_begin(uint32_t id)
+ 		return;
+ 	}
+ 	AbsoluteTime until;
+-	clock_interval_to_deadline(100, kMillisecondScale, &until);
++	clock_interval_to_deadline(250, kMillisecondScale, &until);
+ 	IOLockLock(s8gpu_busy_lock);
+ 	for (;;) {
+ 		bool busy = false;
+@@ -1440,24 +1511,11 @@ s8gpu_read_begin(uint32_t id)
+ 		}
+ 		if (IOLockSleepDeadline(s8gpu_busy_lock, &s8gpu_busy, until, THREAD_UNINT) == THREAD_TIMED_OUT) {
+ 			if (s8gpu_busy_timeouts++ < 8) {
+-				IOLog("S8 GPU: surface %u still being drawn after 100 ms\n", id);
++				IOLog("S8 GPU: surface %u still being drawn after 250 ms\n", id);
+ 			}
+ 			break;
+ 		}
+ 	}
+-	s8gpu_reading = id;
+-	IOLockUnlock(s8gpu_busy_lock);
+-}
+-
+-static void
+-s8gpu_read_end(void)
+-{
+-	if (s8gpu_busy_lock == NULL) {
+-		return;
+-	}
+-	IOLockLock(s8gpu_busy_lock);
+-	s8gpu_reading = 0;
+-	IOLockWakeup(s8gpu_busy_lock, &s8gpu_busy, false);
+ 	IOLockUnlock(s8gpu_busy_lock);
+ }
+ 
+@@ -2151,10 +2209,26 @@ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
+ 	IOLockLock(fLock);
++#if defined(DREAMLTE)
++	if (fFlip && fDirty && !fPowerOff) {
++		/*
++		 * The swap before this one has not been taken yet: wait, so that
++		 * CoreAnimation draws no faster than the panel shows its frames.
++		 */
++		AbsoluteTime until;
++		clock_interval_to_deadline(50, kMillisecondScale, &until);
++		while (fDirty && !fPowerOff) {
++			if (IOLockSleepDeadline(fLock, &fPending, until, THREAD_UNINT) == THREAD_TIMED_OUT) {
++				break;
++			}
++		}
++	}
++#endif
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
+ #if defined(DREAMLTE)
+ 	if (fFlip) {
++		s8gpu_queue_swap(fPowerOff ? NULL : rec);
+ 		/* The present thread shows it: CoreAnimation goes on at once. */
+ 		IOLockWakeup(fLock, &fDirty, true);
+ 		IOLockUnlock(fLock);
+@@ -2199,6 +2273,10 @@ AppleCLCD::presentThread(void *arg, wait_result_t result)
+ 		IOLockLock(fb->fLock);
+ 		memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+ 		fb->fDirty = false;
++#if defined(DREAMLTE)
++		s8gpu_take_swap(rec);
++#endif
++		IOLockWakeup(fb->fLock, &fb->fPending, false);
+ 		IOLockUnlock(fb->fLock);
+ 		fb->present(rec);
+ 	}
+@@ -2213,6 +2291,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 	uintptr_t pixels = fPixels;     /* where this frame is drawn */
+ #if defined(DREAMLTE)
+ 	uint64_t t0 = mach_absolute_time();
++	if (!fFlip) {
++		s8gpu_take_swap(rec);
++	}
+ 	/*
+ 	 * A frame with a layer over the whole panel goes into the back buffer.
+ 	 * Anything smaller is drawn over the picture on display, as before.
+@@ -2398,7 +2479,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		s->release();
+ 	}
+ #if defined(DREAMLTE)
+-	s8gpu_read_end();
++	s8gpu_take_swap(NULL);
+ 	if (!fFlip) {
+ 		sweet_fb_trigger(true);
+ 	} else if (toBack && drawn) {
+@@ -2415,8 +2496,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 		last = t0;
+ 		hist[gap < 20 ? 0 : gap < 37 ? 1 : gap < 100 ? 2 : 3]++;
+ 		if (++shown % 300 == 0) {
+-			IOLog("S8FLIP: last 300 frames: %llu under 20 ms, %llu under 37, %llu under 100, %llu longer; %u flips not latched\n",
+-			    hist[0], hist[1], hist[2], hist[3], sweet_fb_flip_timeouts);
++			IOLog("S8FLIP: last 300 frames: %llu under 20 ms, %llu under 37, %llu under 100, %llu longer; %u flips not latched, %u late surfaces, %u holds (%u timed out)\n",
++			    hist[0], hist[1], hist[2], hist[3], sweet_fb_flip_timeouts,
++			    s8gpu_busy_timeouts, s8gpu_hold_waits, s8gpu_hold_timeouts);
+ 			hist[0] = hist[1] = hist[2] = hist[3] = 0;
+ 		}
+ 	}
+@@ -2591,6 +2673,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 				fFB->fFadeStep = 0;
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
+ 				IOLockWakeup(fFB->fLock, &fFB->fDirty, true);
++#if defined(DREAMLTE)
++				/* Nothing is shown while off: nobody waits for the panel. */
++				s8gpu_queue_swap(off || !fFB->fFlip ? NULL : fFB->fPending);
++				IOLockWakeup(fFB->fLock, &fFB->fPending, false);
++#endif
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
