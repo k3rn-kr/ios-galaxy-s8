@@ -1,0 +1,215 @@
+dreamlte: give the creation properties of a surface back to iOS
+
+On top of 0068. CoreVideo takes the "extended pixels" of a picture (the space
+around it that holds whole decoder blocks) from IOSurfaceCopyAllValues ->
+CreationProperties when the surface comes from another process. The values of
+a surface were ignored, so mediaserverd saw 0 and the HEVC decoder refused
+every tile at the right and lower edge ("OOB destination for 512x512 tile ...
+with 0/0 edge"): no HEIC picture was ever shown, and the default wallpaper was
+only its blue gradient. Now:
+- a surface keeps the dictionary it was made from;
+- selector 10 (IOSurfaceClientUpdateNonBulkValueCache) returns it, and the
+  shared state page says that there are values (seed at +0x20, size at +0x28);
+- struct arguments larger than 4 KiB are wired before they are read or
+  written (IOMemoryDescriptor panics otherwise).
+Values set later are still ignored.
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 7f90c56..7f48210 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -12,6 +12,8 @@
+  *   sel 4   lookup by id: scalar [id], struct out = lock result
+  *   sel 34  lookup by mach port: scalar [port name], struct out = lock result
+  *   sel 35  create mach port: scalars [id, options], scalar out [port name]
++ *   sel 10  copy values: struct in = u32 id, u32, key ("": all of them),
++ *           struct out = u32, u32 value seed, serialized values
+  *   traps   0/1 use count +/- (id, category), 2 lock / 3 unlock
+  *           (id, options, &seed), 4/5 release (id)
+  *
+@@ -37,12 +39,14 @@
+ #include <libkern/c++/OSArray.h>
+ #include <libkern/c++/OSDictionary.h>
+ #include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSSerialize.h>
+ #include <libkern/c++/OSUnserialize.h>
+ #include <sys/proc.h>
+ 
+ enum {
+ 	kSweetSurfaceCreate             = 0,
+ 	kSweetSurfaceLookup             = 4,
++	kSweetSurfaceCopyValue          = 10,
+ 	kSweetSurfaceLimits             = 13,
+ 	kSweetSurfaceLookupFromPort     = 34,
+ 	kSweetSurfaceCreatePort         = 35,
+@@ -65,6 +69,8 @@ enum {
+ #define SWEET_SURFACE_ROW_ALIGN         64
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
++#define SWEET_SURFACE_STATE_VALUE_SEED  0x20    /* u32: changes with the values */
++#define SWEET_SURFACE_STATE_VALUE_SIZE  0x28    /* u32: bytes to ask for, 0: no values */
+ #define kIOSurfaceLockReadOnly          0x1
+ 
+ static IOLock       *sweet_surface_lock;
+@@ -72,6 +78,7 @@ static SweetSurface *sweet_surface_table[SWEET_SURFACE_MAX_ID];
+ static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
+ static uint32_t      sweet_surface_next_id = 1;
+ static uint32_t      sweet_surface_creates_logged;
++static uint32_t      sweet_surface_copies_logged;
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
+@@ -84,6 +91,7 @@ SweetSurface::free()
+ 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
+ 	}
+ 	OSSafeReleaseNULL(kernelMap);
++	OSSafeReleaseNULL(values);
+ 	OSSafeReleaseNULL(memory);
+ 	OSSafeReleaseNULL(state);
+ 	OSObject::free();
+@@ -410,6 +418,7 @@ class IOSurfaceRootUserClient : public IOUserClient {
+ 	IOReturn addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool *existing);
+ 	IOReturn returnSurface(SweetSurface *s, IOExternalMethodArguments *args);
+ 	IOReturn create(IOExternalMethodArguments *args);
++	IOReturn copyValue(IOExternalMethodArguments *args);
+ 
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+@@ -606,9 +615,14 @@ sweet_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
+ 		if (len > args->structureOutputDescriptor->getLength()) {
+ 			return kIOReturnNoSpace;
+ 		}
+-		args->structureOutputDescriptor->writeBytes(0, buf, len);
++		IOReturn ret = args->structureOutputDescriptor->prepare();
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		bool whole = args->structureOutputDescriptor->writeBytes(0, buf, len) == len;
++		args->structureOutputDescriptor->complete();
+ 		args->structureOutputDescriptorSize = len;
+-		return kIOReturnSuccess;
++		return whole ? kIOReturnSuccess : kIOReturnVMError;
+ 	}
+ 	if (args->structureOutput == NULL || len > args->structureOutputSize) {
+ 		return kIOReturnNoSpace;
+@@ -663,7 +677,13 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		if (copy == NULL) {
+ 			return kIOReturnNoMemory;
+ 		}
++		ret = args->structureInputDescriptor->prepare();
++		if (ret != kIOReturnSuccess) {
++			IOFreeData(copy, len);
++			return ret;
++		}
+ 		args->structureInputDescriptor->readBytes(0, copy, len);
++		args->structureInputDescriptor->complete();
+ 		buf = copy;
+ 	}
+ 	OSObject *obj = (buf != NULL && len > 0) ? OSUnserializeXML(buf, len) : NULL;
+@@ -684,6 +704,22 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 	}
+ 	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
+ 	ret = sweet_surface_layout(s, props);
++	if (ret == kIOReturnSuccess) {
++		/*
++		 * IOSurfaceCopyAllValues answers with these. CoreVideo looks for the
++		 * extended pixels (the space around the picture for whole decoder
++		 * blocks) there when a surface comes from another process; without
++		 * them the HEVC decoder refuses every HEIC tile at the edge.
++		 */
++		uint8_t *state = (uint8_t *)s->state->getBytesNoCopy();
++		s->values = OSDictionary::withCapacity(1);
++		if (s->values == NULL || !s->values->setObject("CreationProperties", props)) {
++			ret = kIOReturnNoMemory;
++		} else {
++			put32(state, SWEET_SURFACE_STATE_VALUE_SEED, 1);
++			put32(state, SWEET_SURFACE_STATE_VALUE_SIZE, len + 64);
++		}
++	}
+ 	if (ret == kIOReturnSuccess) {
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+@@ -721,6 +757,53 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 	return ret;
+ }
+ 
++static SweetSurface *sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id);
++
++/* IOSurfaceClientUpdateNonBulkValueCache: the library keeps the answer until the seed changes. */
++IOReturn
++IOSurfaceRootUserClient::copyValue(IOExternalMethodArguments *args)
++{
++	const char *in = (const char *)args->structureInput;
++	uint32_t size = args->structureInputSize, id;
++	if (in == NULL || size < 9 || in[size - 1] != 0) {
++		return kIOReturnBadArgument;
++	}
++	memcpy(&id, in, 4);
++	SweetSurface *s = sweet_surface_held(fLock, fRefs, id);
++	if (s == NULL) {
++		return kIOReturnNotFound;
++	}
++	const OSMetaClassBase *what = s->values;
++	if (what != NULL && in[8] != 0) {
++		what = s->values->getObject(in + 8);
++	}
++	IOReturn ret = kIOReturnNotFound;
++	uint32_t len = 0;
++	if (what != NULL) {
++		ret = kIOReturnNoMemory;
++		OSSerialize *ser = OSSerialize::binaryWithCapacity(4096);
++		if (ser != NULL && what->serialize(ser)) {
++			len = 8 + ser->getLength();
++			uint8_t *out = (uint8_t *)IOMallocZeroData(len);
++			if (out != NULL) {
++				put32(out, 4, 1);               /* the seed, see create() */
++				memcpy(out + 8, ser->text(), len - 8);
++				ret = sweet_struct_out(args, out, len);
++				IOFreeData(out, len);
++			}
++		}
++		OSSafeReleaseNULL(ser);
++	}
++	s->release();
++	if (sweet_surface_copies_logged < 12) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		sweet_surface_copies_logged++;
++		IOLog("SWEET SURF: %s values of id %u, %u bytes -> 0x%x\n", name, id, len, ret);
++	}
++	return ret;
++}
++
+ IOReturn
+ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+@@ -739,6 +822,9 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 	}
+ 	case kSweetSurfaceCreate:
+ 		return create(args);
++	case kSweetSurfaceCopyValue:
++		sweet_surf_log_once("sel", selector);
++		return copyValue(args);
+ 	case kSweetSurfaceLookup: {
+ 		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
+ 		IOReturn ret = kIOReturnNotFound;
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index fbcdfac..67a428d 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -13,6 +13,7 @@
+ #if defined(SWEET)
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
++#include <libkern/c++/OSDictionary.h>
+ #include <libkern/c++/OSObject.h>
+ #include <mach/mach_types.h>
+ 
+@@ -39,6 +40,7 @@ public:
+ 	IOOptionBits              mapCache;     /* cache mode for user mappings */
+ 	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
++	OSDictionary             *values;       /* never changes once published, or NULL */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
